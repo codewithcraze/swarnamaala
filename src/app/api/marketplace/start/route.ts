@@ -32,10 +32,15 @@ export async function POST(request: Request) {
     if (withPlatformId) {
       externalOrderId = normalizeOrderId(body.externalOrderId);
       if (!ORDER_ID_RE.test(externalOrderId)) return bad("Please enter the order ID exactly as shown on the platform.");
-      await connectToDatabase();
-      const existing = await Order.findOne({ source: platform, externalOrderId }).select("_id").lean();
-      if (existing) {
-        return bad("Photos for this order ID have already been submitted. Contact us on WhatsApp if you need to change them.", 409);
+      // Meesho: an existing order (e.g. created by the CRM's Meesho sync, or an
+      // earlier upload) is fine; the photos are added to it in step 2.
+      // Flipkart/Amazon: one submission per order ID.
+      if (platform !== "meesho") {
+        await connectToDatabase();
+        const existing = await Order.findOne({ source: platform, externalOrderId }).select("_id").lean();
+        if (existing) {
+          return bad("Photos for this order ID have already been submitted. Contact us on WhatsApp if you need to change them.", 409);
+        }
       }
     } else {
       email = String(body.email ?? "").trim().toLowerCase();

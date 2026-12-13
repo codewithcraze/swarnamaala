@@ -36,9 +36,34 @@ export async function POST(request: Request) {
 
     await connectToDatabase();
 
-    // Re-check: someone may have submitted this order id since step 1.
-    const dup = await Order.findOne({ source: claim.platform, externalOrderId: claim.externalOrderId }).select("_id").lean();
-    if (dup) return bad("Photos for this order ID have already been submitted.", 409);
+    const key = { source: claim.platform, externalOrderId: claim.externalOrderId };
+    const existing = await Order.findOne(key).select("_id images").lean<{ _id: unknown; images?: string[] }>();
+    if (existing) {
+      // Meesho: add these photos to the order that already exists (created by
+      // the CRM's Meesho sync or an earlier upload). Other platforms: refuse.
+      if (claim.platform !== "meesho") return bad("Photos for this order ID have already been submitted.", 409);
+      const merged = await addPhotosToOrder(key, claim.name, images, note);
+      if (!merged) {
+        const left = Math.max(0, MAX_MARKETPLACE_QTY - (existing.images?.length ?? 0));
+        return bad(
+          left > 0
+            ? `This order already has ${existing.images?.length ?? 0} photos. You can add ${left} more.`
+            : `This order already has the maximum of ${MAX_MARKETPLACE_QTY} photos. Contact us on WhatsApp to change them.`,
+          409
+        );
+      }
+      return NextResponse.json({
+        ok: true,
+        orderId: String(merged._id),
+        externalOrderId: claim.externalOrderId,
+        merged: true,
+        addedPhotos: images.length,
+        totalPhotos: merged.images?.length ?? images.length,
+        hasEmail: false,
+        accountCreated: false,
+        emailSent: false,
+      });
+    }
 
     // Meesho/Flipkart/Amazon: no email given, so no account. Otherwise find or
     // create the customer account.
@@ -77,11 +102,31 @@ export async function POST(request: Request) {
         source: claim.platform,
         externalOrderId: claim.externalOrderId,
         images,
+        photosSubmittedAt: new Date(),
         note: note || undefined,
       });
     } catch (e) {
-      // Unique index on (source, externalOrderId) — a parallel submit won.
-      if ((e as { code?: number }).code === 11000) return bad("Photos for this order ID have already been submitted.", 409);
+      // Unique index on (source, externalOrderId): the order was created at the
+      // same moment (parallel upload or the Meesho sync). Meesho: add to it.
+      if ((e as { code?: number }).code === 11000) {
+        if (claim.platform === "meesho") {
+          const merged = await addPhotosToOrder(key, claim.name, images, note);
+          if (merged) {
+            return NextResponse.json({
+              ok: true,
+              orderId: String(merged._id),
+              externalOrderId: claim.externalOrderId,
+              merged: true,
+              addedPhotos: images.length,
+              totalPhotos: merged.images?.length ?? images.length,
+              hasEmail: false,
+              accountCreated: false,
+              emailSent: false,
+            });
+          }
+        }
+        return bad("Photos for this order ID have already been submitted.", 409);
+      }
       throw e;
     }
 
@@ -119,6 +164,49 @@ export async function POST(request: Request) {
     if (e?.code === 11000) return bad("This email or order ID is already in use.", 409);
     return bad("Could not save your order. Please try again.", 500);
   }
+}
+
+// Appends photos to an existing order in one atomic update, so two uploads at
+// once can't lose photos or go over the limit. Quantity follows the photo
+// count (one magnet per photo). Fills the customer name if the order has none
+// (orders created by the Meesho sync don't), and appends the note.
+// Returns the updated order, or null if the total would exceed the limit.
+async function addPhotosToOrder(
+  key: { source: string; externalOrderId: string },
+  name: string,
+  images: string[],
+  note: string
+) {
+  const current = { $ifNull: ["$images", []] };
+  const stamp = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+  return Order.findOneAndUpdate(
+    { ...key, $expr: { $lte: [{ $add: [{ $size: current }, images.length] }, MAX_MARKETPLACE_QTY] } },
+    [
+      { $set: { images: { $concatArrays: [current, images] } } },
+      {
+        $set: {
+          quantity: { $size: "$images" },
+          unitLabel: {
+            $concat: [{ $toString: { $size: "$images" } }, { $cond: [{ $gt: [{ $size: "$images" }, 1] }, " Magnets", " Magnet"] }, " · Meesho"],
+          },
+          customerName: { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$customerName", ""] } }, 0] }, "$customerName", name] },
+          photosSubmittedAt: "$$NOW",
+          ...(note
+            ? {
+                note: {
+                  $cond: [
+                    { $gt: [{ $strLenCP: { $ifNull: ["$note", ""] } }, 0] },
+                    { $concat: ["$note", `\n\n[${stamp}] `, note] },
+                    note,
+                  ],
+                },
+              }
+            : {}),
+        },
+      },
+    ],
+    { new: true }
+  ).lean<{ _id: unknown; images?: string[] }>();
 }
 
 function bad(error: string, status = 400) {

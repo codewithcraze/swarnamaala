@@ -57,6 +57,8 @@ const OrderSchema = new Schema(
     // public send-photos page, "manual" = typed in from the CRM. Both are
     // listed in the CRM's separate section, not the main Orders list.
     entry: { type: String, index: true },
+    // When the customer last sent photos through the send-photos page.
+    photosSubmittedAt: Date,
     codFee: { type: Number, default: 0, min: 0 },
 
     images: {
